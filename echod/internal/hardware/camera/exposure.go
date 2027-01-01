@@ -25,7 +25,7 @@ func meter(bayer []byte) float64 {
 	var count [zoneRows][zoneCols]float64
 	groups := sensorW / 4
 	for y := 0; y+1 < sensorH; y += meterRowStep {
-		line := bayer[y*bytesPerLine:]
+		line := bayer[y*rawLine():]
 		zy := y * zoneRows / sensorH
 		for g := 0; g < groups; g += meterGroupStep {
 			i := g * 5
@@ -33,7 +33,12 @@ func meter(bayer []byte) float64 {
 				break
 			}
 			// The group's second pixel: green on an even row.
-			v := float64(uint16(line[i+1])>>2 | (uint16(line[i+2])&0xF)<<6)
+			var v float64
+			if mipiRaw {
+				v = float64(mipiPx(line, 4*g+1))
+			} else {
+				v = float64(uint16(line[i+1])>>2 | (uint16(line[i+2])&0xF)<<6)
+			}
 			// Above the sensor's black level, so the target means the same on every sensor.
 			v = math.Max(0, v-float64(sensor.pedestal))
 			zx := g * zoneCols / groups

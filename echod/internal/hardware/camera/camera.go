@@ -856,7 +856,12 @@ func convert(raw []byte) (*image.RGBA, tone) {
 
 // stats levels one frame: gray-world white balance, the darkest 0.1% at black (within reason), the
 // top percentile at white, gamma 1/1.8 or steeper for a backlit frame.
-func stats(raw []byte) tone { return sample(raw, statsStep) }
+func stats(raw []byte) tone {
+	if mipiRaw {
+		return sampleIn(raw, statsStep, geometry{sensorW, sensorH, camssLine})
+	}
+	return sample(raw, statsStep)
+}
 
 // statsStep is how many cells the measurement moves on by. Levels and white balance come from a
 // sixteenth of the frame; sampling every cell measures the same picture for four times the work.
@@ -892,7 +897,10 @@ func sampleWith(raw []byte, step int, geo geometry, unpack bool) tone {
 		down := y >= cellsH/4 && y < cellsH*3/4
 		for x := 0; x < cellsW; x += step {
 			var r, g, b uint16
-			if row0 == nil {
+			if mipiRaw && row0 == nil {
+				r, b = mipiPx(l0, 2*x), mipiPx(l1, 2*x+1)
+				g = mipiPx(l0, 2*x+1) + mipiPx(l1, 2*x)
+			} else if row0 == nil {
 				// An even step takes cells that start a 5-byte group (four pixels, two cells):
 				// its first two pixels, read straight from the packed line rather than the whole
 				// line unpacked for them, which cost as much as the rest of the frame's work.
@@ -1059,6 +1067,7 @@ func (f *Frame) Full() *image.RGBA {
 	}
 	g := streamed()
 	w, h := g.w, g.h
+	raw := f.packed()
 	luts := f.level().tables()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	bands := runtime.NumCPU()
@@ -1074,7 +1083,7 @@ func (f *Frame) Full() *image.RGBA {
 			lo, hi := max(y0-1, 0), min(y1+1, h)
 			px := make([]uint16, (hi-lo)*w)
 			for y := lo; y < hi; y++ {
-				unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
+				unpackLine(raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
 			}
 			for y := y0; y < y1; y++ {
 				developRow(img.Pix[y*img.Stride:], px, lo, w, h, y, luts)
@@ -1151,6 +1160,10 @@ func (f *Frame) FullYUYV(dst []byte) bool {
 	}
 	luts := f.level().tables()
 	img := f.developed
+	var raw []byte
+	if img == nil {
+		raw = f.packed()
+	}
 	bands := runtime.NumCPU()
 	var wg sync.WaitGroup
 	for b := range bands {
@@ -1167,7 +1180,7 @@ func (f *Frame) FullYUYV(dst []byte) bool {
 			lo, hi := max(y0-1, 0), min(y1+1, h)
 			px := make([]uint16, (hi-lo)*w)
 			for y := lo; y < hi; y++ {
-				unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
+				unpackLine(raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
 			}
 			row := make([]uint8, w*4)
 			for y := y0; y < y1; y++ {
@@ -1197,7 +1210,7 @@ func (f *Frame) GPUYUYV() (fd, stride, w, h int, ok bool) {
 		return -1, 0, 0, 0, false
 	}
 	g := streamed()
-	fd, stride, err := gpu.DevelopDMABuf(f.raw, g.w, g.h, g.bpl, f.level().tables(), sensor.blueFirst)
+	fd, stride, err := gpu.DevelopDMABuf(f.packed(), g.w, g.h, g.bpl, f.level().tables(), sensor.blueFirst)
 	if err != nil {
 		slog.Debug("camera: gpu development", "err", err)
 		return -1, 0, 0, 0, false
@@ -1233,7 +1246,11 @@ func clamp8(v int32) uint8 {
 // Bayer cell (x, y) is pixels (2x, 2y) to (2x+1, 2y+1), and its greens are (2x+1, 2y) and (2x, 2y+1).
 func lumaGrid(raw []byte, w, h int) []uint8 {
 	out := make([]uint8, w*h)
+	bpl := rawLine()
 	px := func(line []byte, x int) uint16 {
+		if mipiRaw {
+			return mipiPx(line, x)
+		}
 		i := x / 4 * 5
 		if i+4 >= len(line) {
 			return 0
@@ -1251,11 +1268,11 @@ func lumaGrid(raw []byte, w, h int) []uint8 {
 	}
 	for gy := range h {
 		y := (2*gy + 1) * Height / (2 * h)
-		if (2*y+2)*bytesPerLine > len(raw) {
+		if (2*y+2)*bpl > len(raw) {
 			continue
 		}
-		row0 := raw[(2*y)*bytesPerLine : (2*y+1)*bytesPerLine]
-		row1 := raw[(2*y+1)*bytesPerLine : (2*y+2)*bytesPerLine]
+		row0 := raw[(2*y)*bpl : (2*y+1)*bpl]
+		row1 := raw[(2*y+1)*bpl : (2*y+2)*bpl]
 		for gx := range w {
 			x := (2*gx + 1) * Width / (2 * w)
 			g := px(row0, 2*x+1) + px(row1, 2*x) // 11 bits

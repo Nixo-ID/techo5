@@ -33,6 +33,7 @@ type Frame struct {
 
 	mu        sync.Mutex
 	raw       []byte      // the sensor's frame as it came
+	repacked  []byte      // raw in the packing the cores' developers read, where it came in another (packed)
 	developed *image.RGBA // Full's picture, made once
 	rgba      *image.RGBA
 	tone      tone
@@ -44,7 +45,7 @@ func (f *Frame) Image() *image.RGBA {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.rgba == nil && f.raw != nil {
-		f.rgba = render(f.raw, f.level())
+		f.rgba = render(f.packed(), f.level())
 	}
 	return f.rgba
 }
@@ -57,6 +58,22 @@ func (f *Frame) Luma(w, h int) []uint8 {
 		return nil
 	}
 	return lumaGrid(f.raw, w, h)
+}
+
+// repackRaw makes the packing the cores' developers read of a frame that came in another. Nil where the
+// sensor's own is that already.
+var repackRaw func(raw []byte) []byte
+
+// packed is the frame as the cores' developers read it, repacked once, when the first of them asks; with
+// f.mu held.
+func (f *Frame) packed() []byte {
+	if repackRaw == nil || f.raw == nil {
+		return f.raw
+	}
+	if f.repacked == nil {
+		f.repacked = repackRaw(f.raw)
+	}
+	return f.repacked
 }
 
 // level is the tone the frame was measured at, with f.mu held.

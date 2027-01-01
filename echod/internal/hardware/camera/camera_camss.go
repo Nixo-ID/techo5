@@ -17,14 +17,16 @@ package camera
 // less than the sensor's 1304.
 //
 // The frame arrives as MIPI packs 10-bit Bayer: four pixels' high bytes, then a byte of their low
-// two bits each, in lines padded to eight bytes. Everything from the frame on reads the Show 5's
-// packing, least significant bits first with no padding, so each frame is packed again that way as
-// it comes (repackCAMSS), in the same pass as the column is dropped. It is the sensor's binned mode,
-// 1304 by 980, a quarter of the full frame, to keep that pass short.
+// two bits each, in lines padded to eight bytes. The ThinkSmart View's are handed out that way: the GPU
+// develops them from it (gpu.Raw), and what the cores measure on every frame or often (meter, stats,
+// lumaGrid) reads its few pixels out of it (mipiPx). The cores' developers read the Show 5's packing,
+// least significant bits first with no padding, so a frame one of them wants is packed again that way
+// (repackCAMSS, 18 ms on this SoC), in the same pass as the column is dropped. It is the sensor's binned
+// mode, 1304 by 980, a quarter of the full frame, to keep that pass short.
 //
 // The Lenovo Smart Display 8 (amber) on the same kernel has an OmniVision OV5693 behind the same chain
 // (amberSensor). It stands upside down too, but the driver's flips stop the stream (no frame arrives
-// with either of them on, 2026-12-20), so the frame is turned in the repacking pass instead: lines
+// with either of them on, 2026-12-20), so each frame is packed again as it comes and turned in that pass: lines
 // taken from the last, pixels from the end of each. Turned, its Bayer cell starts on red.
 
 import (
@@ -273,9 +275,52 @@ func openCAMSS() (*v4l2Cam, error) {
 	return v, nil
 }
 
+// The ThinkSmart View's own layout (thinkSmartCAMSS), as constants for what reads its frames unpacked.
+const (
+	camssLine = 1632
+	camssSkip = 1
+	camssH    = 980
+)
+
+// mipiRaw is whether frames are handed out as MIPI packs them, camssLine bytes a line and camssSkip
+// columns before the first one wanted: the ThinkSmart View's, whose GPU helper takes them. Not the Smart
+// Display 8's, which are turned as they are packed again. A variable for tests.
+var mipiRaw = layout.ThinkSmart()
+
+func init() {
+	if mipiRaw {
+		repackRaw = repackMIPI
+	}
+}
+
+// repackMIPI is a whole frame through repackCAMSS, into a buffer of its own.
+func repackMIPI(raw []byte) []byte {
+	out := make([]byte, frameBytes)
+	repackCAMSS(raw, out, camssLine, camssSkip, sensorW, sensorH)
+	return out
+}
+
+// rawLine is the bytes a line of the frames as they are handed out.
+func rawLine() int {
+	if mipiRaw {
+		return camssLine
+	}
+	return bytesPerLine
+}
+
+// mipiPx is pixel x of a line as MIPI packs it, counted from the first one wanted.
+func mipiPx(line []byte, x int) uint16 {
+	x += camssSkip
+	i, k := x/4*5, x%4
+	return uint16(line[i+k])<<2 | uint16(line[i+4]>>(2*k)&3)
+}
+
 // camssRepacker makes repackCAMSS's scratch once and returns it bound: one frame is repacked at a
 // time, into the same buffer, which the caller copies what it keeps from.
 func camssRepacker(spec camssSpec) func([]byte) []byte {
+	if mipiRaw {
+		return func(raw []byte) []byte { return raw } // handed out as it came; packed() repacks it
+	}
 	out := make([]byte, frameBytes)
 	if spec.turn {
 		return func(raw []byte) []byte {
