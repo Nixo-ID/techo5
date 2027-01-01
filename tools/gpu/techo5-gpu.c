@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <GLES3/gl3.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <errno.h>
@@ -127,7 +128,21 @@ enum {
 				// bits, a[3] the flags (bit 0 BT.709, bit 1 full range; always nearest); fds: the
 				// frame (as OP_PRESENT_MM21's, when new), the out buffer (crop w * h * 4 bytes, R,
 				// G, B, A), when new
+	// A camera frame developed as OP_DEVELOP does, then cropped, scaled (nearest) and written as NV12
+	// straight into a hardware video encoder's picture buffer, a dmabuf of the encoder's (the ThinkSmart
+	// View's Venus, VIDIOC_EXPBUF): Y from the buffer's start, CbCr interleaved at uv_off, both stride
+	// bytes a row; BT.601 limited range, as the cores' own conversion (camera FullNV12) writes it.
+	OP_DEVELOP_NV12 = 20,	// a[0] w | h << 16; a[1] bpl (bits 0-14) | slot << 16 (bits 16-19) | blue
+				// first << 31 | as MIPI packs it << 30, and then the columns before the first one
+				// wanted (bits 28-29); a[2] crop x | y << 16; a[3] crop w | h << 16; a[4] out w | h << 16
+				// (even); a[5] stride; a[6] uv_off. fds: raw, tables (as OP_DEVELOP's, when new), the
+				// encoder's buffer for this slot when it is new to the slot (NV12_SLOTS of them).
+	OP_NV12_DROP = 21,	// let go of every encoder buffer OP_DEVELOP_NV12 holds (its images keep the
+				// dmabufs, and with them the encoder's contiguous memory, alive): sent when the
+				// encoder is closed.
 };
+
+#define NV12_SLOTS 16
 
 // struct color is OP_COLOR's buffer: a 3x3 matrix applied to the panel's R, G, B (row-major, out =
 // m * in, 16.16 fixed point), then one curve a channel, 256 points over the input's range, 0..65535.
@@ -263,6 +278,7 @@ static GLuint program(const char *vs, const char *defines, const char *fs)
 //
 // flip turns uv upside down, for a target whose first row in memory is the panel's top one (the
 // framebuffer's panel): the shaders below go on taking uv as a window's, bottom-up.
+//
 static const char *vs_quad =
 	"attribute vec2 pos;\n"
 	"uniform float flip;\n"
@@ -487,6 +503,153 @@ static const char *fs_planar =
 	"  gl_FragColor = o;\n"
 	"}\n";
 
+// NV12 for a video encoder (OP_DEVELOP_NV12), from the developed RGBA picture, exactly as the cores'
+// conversion makes it (camera FullNV12): output pixel (ox, oy) is source pixel (x0 + ox*cw/ow, y0 +
+// oy*ch/oh), integer division; BT.601 limited range with its integer coefficients; a chroma pair the
+// average (rounded down) of the two even-row pixels it covers. Integers below 2^24 are exact in highp
+// floats, but a GPU divides by multiplying with a reciprocal: 960 * (1/960) came out 0.99999994 and floor
+// took it to 0 (Intel's iris: every output row from the second on was a row off). So idiv
+// takes the float quotient as a guess and corrects it by one either way with exact products. Division
+// by a power of two (the >> 8, the averages) is exact as it is. Y is drawn into an R8 image of the
+// encoder's buffer, CbCr into a GR88 image of it (Cb the first byte).
+#define NV12_GLSL \
+	"precision highp float;\n" \
+	"varying highp vec2 uv;\n" \
+	"uniform sampler2D rgb;\n" \
+	"uniform vec2 size;\n"		/* the RGBA picture's w, h */ \
+	"uniform vec4 crop;\n"		/* x0, y0, cw, ch */ \
+	"uniform vec2 osize;\n"		/* ow, oh */ \
+	"float idiv(float a, float b) {\n" \
+	"  float q = floor(a / b);\n" \
+	"  if ((q + 1.0) * b <= a) q += 1.0;\n" \
+	"  if (q * b > a) q -= 1.0;\n" \
+	"  return q;\n" \
+	"}\n" \
+	"vec3 src(float ox, float oy) {\n" \
+	"  vec2 s = crop.xy + vec2(idiv(ox * crop.z, osize.x), idiv(oy * crop.w, osize.y));\n" \
+	"  return floor(texture2D(rgb, (s + 0.5) / size).rgb * 255.0 + 0.5);\n" \
+	"}\n"
+static const char *fs_nv12y =
+	NV12_GLSL
+	"void main() {\n"
+	"  vec3 c = src(floor(uv.x * osize.x), floor(uv.y * osize.y));\n"
+	"  float y = floor((66.0 * c.r + 129.0 * c.g + 25.0 * c.b + 128.0) / 256.0) + 16.0;\n"
+	"  gl_FragColor = vec4(y / 255.0, 0.0, 0.0, 1.0);\n"
+	"}\n";
+static const char *fs_nv12uv =
+	NV12_GLSL
+	"void main() {\n"
+	"  float ox = floor(uv.x * osize.x * 0.5) * 2.0, oy = floor(uv.y * osize.y * 0.5) * 2.0;\n"
+	"  vec3 m = floor((src(ox, oy) + src(ox + 1.0, oy)) / 2.0);\n"
+	"  float cb = floor((-38.0 * m.r - 74.0 * m.g + 112.0 * m.b + 128.0) / 256.0) + 128.0;\n"
+	"  float cr = floor((112.0 * m.r - 94.0 * m.g - 18.0 * m.b + 128.0) / 256.0) + 128.0;\n"
+	"  gl_FragColor = vec4(cb / 255.0, cr / 255.0, 0.0, 1.0);\n"
+	"}\n";
+
+// The same three steps for an OpenGL ES 3 GPU, in integers, made for the Adreno 506 (develop_quads): a
+// texel of the unpacked frame is a whole 2x2 Bayer cell, so a pixel's nine samples come with four reads.
+// Every value fits 16 bits, which mediump lets the GPU keep in half registers. Byte for byte the result
+// of the shaders above.
+static const char *vs_quad3 =
+	"#version 300 es\n"
+	"in vec2 pos;\n"
+	"void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+// A cell is (even column, odd column) of its even row, then of its odd one. Its two columns lie in three
+// bytes: samples k and k + 1 of a group of four, k = 0 or 2, begin in byte k.
+static const char *fs_cells =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform mediump usampler2D raw;\n"
+	"out mediump uvec4 cell;\n"
+	"mediump uvec2 two(int b, int y, mediump int s) {\n"
+	"  mediump uint b0 = texelFetch(raw, ivec2(b, y), 0).r, b1 = texelFetch(raw, ivec2(b + 1, y), 0).r;\n"
+	"  mediump uint b2 = texelFetch(raw, ivec2(b + 2, y), 0).r;\n"
+	"  return uvec2((b0 | b1 << 8) >> s, (b1 | b2 << 8) >> (s + 2)) & 1023u;\n"
+	"}\n"
+	"void main() {\n"
+	"  ivec2 c = ivec2(gl_FragCoord.xy);\n"
+	"  int odd = c.x & 1, b = (c.x >> 1) * 5 + odd * 2, y = c.y * 2;\n"
+	"  cell = uvec4(two(b, y, odd * 4), two(b, y + 1, odd * 4));\n"
+	"}\n";
+
+// The same cell of a frame as MIPI packs it (the ThinkSmart View's, as its camera hands it over): four
+// samples' high eight bits a byte each, then a byte of their low two bits, the first one's lowest. The
+// picture starts skip columns into the line.
+static const char *fs_cells_mipi =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform mediump usampler2D raw;\n"
+	"uniform int skip;\n"
+	"out mediump uvec4 cell;\n"
+	"mediump uint one(int x, int y) {\n"
+	"  int b = (x >> 2) * 5, k = x & 3;\n"
+	"  return texelFetch(raw, ivec2(b + k, y), 0).r << 2 | (texelFetch(raw, ivec2(b + 4, y), 0).r >> (k * 2) & 3u);\n"
+	"}\n"
+	"void main() {\n"
+	"  ivec2 c = ivec2(gl_FragCoord.xy) * 2;\n"
+	"  int x = c.x + skip;\n"
+	"  cell = uvec4(one(x, c.y), one(x + 1, c.y), one(x, c.y + 1), one(x + 1, c.y + 1));\n"
+	"}\n";
+
+// Red is always the cell's first sample and blue its last (bluefirst swaps them at the end), so a color
+// is its own sample where the pixel is one of that color, and else the average of that sample in the
+// cells to the side, above or below, or all four. The cell beyond an edge is the edge's own, whose
+// sample of that color is the one a mirrored frame has there.
+static const char *fs_develop3 =
+	"#version 300 es\n"
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform mediump usampler2D cells;\n"
+	"uniform mediump sampler2D tables;\n"
+	"uniform ivec2 last;\n"		// the last cell's column and row
+	"uniform bool bluefirst;\n"
+	"out mediump vec4 color;\n"
+	"mediump float lut(int row, mediump uint v) { return texelFetch(tables, ivec2(int(v) * 2, row), 0).r; }\n"
+	"void main() {\n"
+	"  ivec2 p = ivec2(gl_FragCoord.xy), c = p >> 1, o = p & 1;\n"
+	"  ivec2 n = clamp(c + o * 2 - 1, ivec2(0), last);\n"
+	"  bool ox = o.x == 1, oy = o.y == 1;\n"
+	"  mediump uvec4 s = texelFetch(cells, c, 0);\n"
+	"  mediump uvec4 h = s + texelFetch(cells, ivec2(n.x, c.y), 0);\n"
+	"  mediump uvec4 v = texelFetch(cells, ivec2(c.x, n.y), 0);\n"
+	"  mediump uvec4 x = h + v + texelFetch(cells, n, 0);\n"
+	"  v += s;\n"
+	"  mediump uint r = oy ? (ox ? x.r >> 2 : v.r >> 1) : (ox ? h.r >> 1 : s.r);\n"
+	"  mediump uint b = oy ? (ox ? s.a : h.a >> 1) : (ox ? v.a >> 1 : x.a >> 2);\n"
+	"  mediump uint g = oy ? (ox ? (h.b + v.g) >> 2 : s.b) : (ox ? s.g : (h.g + v.b) >> 2);\n"
+	"  color = vec4(lut(0, bluefirst ? b : r), lut(1, g), lut(2, bluefirst ? r : b), 1.0);\n"
+	"}\n";
+
+// NV12 of a picture that is cut but not scaled, the camera's own case: no division.
+#define NV12_GLSL3 \
+	"#version 300 es\n" \
+	"precision highp float;\n" \
+	"precision highp int;\n" \
+	"uniform mediump sampler2D rgb;\n" \
+	"uniform ivec2 at;\n"		/* the cut's x0, y0 */ \
+	"mediump ivec3 px(ivec2 p) { return ivec3(texelFetch(rgb, p, 0).rgb * 255.0 + 0.5); }\n"
+static const char *fs_nv12y3 =
+	NV12_GLSL3
+	"out mediump vec4 o;\n"
+	"void main() {\n"
+	"  mediump uvec3 c = uvec3(px(ivec2(gl_FragCoord.xy) + at));\n"
+	"  mediump uint y = ((66u * c.r + 129u * c.g + 25u * c.b + 128u) >> 8) + 16u;\n"
+	"  o = vec4(float(y) / 255.0, 0.0, 0.0, 1.0);\n"
+	"}\n";
+static const char *fs_nv12uv3 =
+	NV12_GLSL3
+	"out mediump vec4 o;\n"
+	"void main() {\n"
+	"  ivec2 p = ivec2(gl_FragCoord.xy) * 2 + at;\n"
+	"  mediump ivec3 m = (px(p) + px(p + ivec2(1, 0))) >> 1;\n"
+	"  mediump int cb = ((-38 * m.r - 74 * m.g + 112 * m.b + 128) >> 8) + 128;\n"
+	"  mediump int cr = ((112 * m.r - 94 * m.g - 18 * m.b + 128) >> 8) + 128;\n"
+	"  o = vec4(float(cb) / 255.0, float(cr) / 255.0, 0.0, 1.0);\n"
+	"}\n";
+
 // What an effect may have: programs, textures (its samplers t0 to t7) and parameters (vec4s, p[]).
 #define FX_PROGRAMS 16
 #define FX_TEXTURES 10
@@ -605,6 +768,17 @@ static struct {
 	GLuint dma_tex, dma_fbo;
 	uint32_t dma_w, dma_h;
 	uint32_t dw, dh, dbpl;
+	// the ES 3 way (develop_quads): its programs, all of them or none, and its raw and cell textures
+	GLuint p_cells, p_cells_mipi, p_develop3, p_nv12y3, p_nv12uv3, raw3_tex, cell_tex, cell_fbo;
+	uint32_t qw, qh, qbpl;
+	// OP_DEVELOP_NV12: the programs, and each slot's encoder buffer as two images drawn into, its Y (R8)
+	// and its CbCr (GR88), with the geometry they were made for
+	GLuint p_nv12y, p_nv12uv;
+	struct nv12_slot {
+		EGLImageKHR yimg, uvimg;
+		GLuint ytex, uvtex, yfbo, uvfbo;
+		uint32_t ow, oh, stride, uv_off;
+	} nv12_slot[NV12_SLOTS];
 } g = { .drm = -1, .canvas.fd = -1, .frame.fd = -1, .mm.fd = -1, .mmk.fd = -1, .mm_out.fd = -1, .raw.fd = -1, .tables.fd = -1, .out.fd = -1,
 	.color.fd = -1, .gain = 1, .fb = -1, .page.fd = -1, .fx_params.fd = -1,
 	.fx_mem = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } },
@@ -648,6 +822,23 @@ static int open_card(void)
 	return -ENODEV;
 }
 
+// open_render is a render node, for a check that shows nothing: the first to open a card becomes its DRM
+// master, and while there is one the kernel refuses the framebuffer's pans, which a daemon drawing on
+// /dev/fb0 meanwhile would fail with.
+static int open_render(void)
+{
+	char path[32];
+	for (int i = 128; i < 136; i++) {
+		snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
+		int fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd >= 0)
+			return fd;
+	}
+	return -ENODEV;
+}
+
+static int render_only; // set by a check before gl_start
+
 // panel_program is the program that draws the canvas (frame 0) or a video frame (1) onto the panel
 // for what the frame needs now: the lift, the color matrix, and over, the canvas as controls over a
 // frame. Each variant is compiled the first time it is asked for; 0 when it cannot be.
@@ -674,7 +865,7 @@ static int gl_start(void)
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
 	// A test's framebuffer is the panel wherever this runs: on a desk too, whose own screen is not
 	// to be taken.
-	g.drm = getenv("TECHO5_GPU_FB_TEST") ? -ENODEV : open_card();
+	g.drm = getenv("TECHO5_GPU_FB_TEST") ? -ENODEV : render_only ? open_render() : open_card();
 	if (g.drm < 0 && !getenv("TECHO5_GPU_FB_TEST") && access("/dev/mali0", F_OK)) {
 		// No DRM card and no kbase either: nothing to draw with, and the cores draw (a DRM board whose
 		// card failed to probe stays on them rather than taking its fbdev emulation).
@@ -699,8 +890,12 @@ static int gl_start(void)
 	if (g.dpy == EGL_NO_DISPLAY || !eglInitialize(g.dpy, NULL, NULL))
 		return -ENODEV;
 	eglBindAPI(EGL_OPENGL_ES_API);
+	// TECHO5_GPU_GLES=3 asks for an OpenGL ES 3 context (the shaders are GLSL ES 1.00, which it runs as
+	// well): for a driver that draws into R8 and RG8 images only there (OP_DEVELOP_NV12's targets).
+	const char *gles = getenv("TECHO5_GPU_GLES");
+	int es3 = gles && !strcmp(gles, "3");
 	EGLint attrs[] = { EGL_SURFACE_TYPE, g.fb >= 0 ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-		EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE };
+		EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_RENDERABLE_TYPE, es3 ? 0x40 /* EGL_OPENGL_ES3_BIT */ : EGL_OPENGL_ES2_BIT, EGL_NONE };
 	EGLConfig cfgs[64];
 	EGLint n = 0;
 	eglChooseConfig(g.dpy, attrs, cfgs, 64, &n);
@@ -716,7 +911,7 @@ static int gl_start(void)
 	}
 	if (!g.cfg)
 		return -ENODEV;
-	EGLint cattrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+	EGLint cattrs[] = { EGL_CONTEXT_CLIENT_VERSION, es3 ? 3 : 2, EGL_NONE };
 	g.ctx = eglCreateContext(g.dpy, g.cfg, EGL_NO_CONTEXT, cattrs);
 	if (g.ctx == EGL_NO_CONTEXT || !eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
 		return -ENODEV;
@@ -731,6 +926,22 @@ static int gl_start(void)
 	g.p_planar = program(vs_quad, "", fs_planar);
 	if (!panel_program(0, 0) || !panel_program(1, 0) || !g.p_unpack || !g.p_develop || !g.p_yuyv || !g.p_planar)
 		return -EINVAL;
+	// Only OP_DEVELOP_NV12 needs these: a GPU that cannot compile them refuses that alone.
+	g.p_nv12y = program(vs_quad, "", fs_nv12y);
+	g.p_nv12uv = program(vs_quad, "", fs_nv12uv);
+	// The ES 3 way, on the GPU it was measured on, or on any with TECHO5_GPU_CELLS=1 (0: never).
+	const char *cells = getenv("TECHO5_GPU_CELLS"), *name = (const char *)glGetString(GL_RENDERER);
+	int major = 0;
+	sscanf((const char *)glGetString(GL_VERSION), "OpenGL ES %d", &major);
+	if (major >= 3 && (cells ? !strcmp(cells, "1") : name && !strcmp(name, "FD506"))) {
+		g.p_cells = program(vs_quad3, "", fs_cells);
+		g.p_cells_mipi = program(vs_quad3, "", fs_cells_mipi);
+		g.p_develop3 = program(vs_quad3, "", fs_develop3);
+		g.p_nv12y3 = program(vs_quad3, "", fs_nv12y3);
+		g.p_nv12uv3 = program(vs_quad3, "", fs_nv12uv3);
+		if (!g.p_cells || !g.p_cells_mipi || !g.p_develop3 || !g.p_nv12y3 || !g.p_nv12uv3)
+			g.p_cells = 0;
+	}
 	// The lift's variants now, not at its first step: a step has half a second (echod's liftWait), and a
 	// compile on a cold shader cache on the T720 can take a good part of that. A failure here is left to
 	// panel_program, which tries again when a frame asks.
@@ -2762,19 +2973,63 @@ static int dma_target(uint32_t w, uint32_t h, int *fd, uint32_t *stride)
 	return 0;
 }
 
-static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
+// develop_quads is develop_rgb's two passes the ES 3 way, into g.rgb_tex; -ENOSYS when this GPU does not
+// draw into 16-bit integer cells after all, and the other way is taken from then on. skip is -1, or for a
+// frame as MIPI packs it the columns before the first one wanted.
+static int develop_quads(uint32_t w, uint32_t h, uint32_t bpl, uint32_t bluefirst, int skip)
 {
-	uint32_t w = r->a[0], h = r->a[1], bpl = r->a[2], bluefirst = r->a[3], mode = r->a[4];
+	glActiveTexture(GL_TEXTURE0);
+	if (w != g.qw || h != g.qh || bpl != g.qbpl) {
+		if (!g.raw3_tex) {
+			g.raw3_tex = texture();
+			g.cell_tex = texture();
+			glGenFramebuffers(1, &g.cell_fbo);
+		}
+		glBindTexture(GL_TEXTURE_2D, g.raw3_tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, bpl, h, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, NULL);
+		glBindTexture(GL_TEXTURE_2D, g.cell_tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16UI, w / 2, h / 2, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, NULL);
+		glBindFramebuffer(GL_FRAMEBUFFER, g.cell_fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.cell_tex, 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR) {
+			say("no 16-bit integer cells to draw into: developing without");
+			g.p_cells = 0;
+			return -ENOSYS;
+		}
+		g.qw = w, g.qh = h, g.qbpl = bpl;
+	}
+	glDisable(GL_BLEND);
+	glBindTexture(GL_TEXTURE_2D, g.raw3_tex);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bpl, h, GL_RED_INTEGER, GL_UNSIGNED_BYTE, g.raw.p);
+	glBindFramebuffer(GL_FRAMEBUFFER, g.cell_fbo);
+	glViewport(0, 0, w / 2, h / 2);
+	GLuint cells = skip < 0 ? g.p_cells : g.p_cells_mipi;
+	glUseProgram(cells);
+	glUniform1i(glGetUniformLocation(cells, "raw"), 0);
+	if (skip >= 0)
+		glUniform1i(glGetUniformLocation(cells, "skip"), skip);
+	quad();
+
+	glBindFramebuffer(GL_FRAMEBUFFER, g.rgb_fbo);
+	glViewport(0, 0, w, h);
+	glUseProgram(g.p_develop3);
+	glBindTexture(GL_TEXTURE_2D, g.cell_tex);
+	glUniform1i(glGetUniformLocation(g.p_develop3, "cells"), 0);
+	glUniform1i(glGetUniformLocation(g.p_develop3, "tables"), 1);
+	glUniform2i(glGetUniformLocation(g.p_develop3, "last"), w / 2 - 1, h / 2 - 1);
+	glUniform1i(glGetUniformLocation(g.p_develop3, "bluefirst"), bluefirst != 0);
+	quad();
+	return 0;
+}
+
+// develop_rgb develops the raw frame in g.raw with the tables in g.tables into g.rgb_tex (w x h RGBA):
+// the unpack and develop passes, OP_DEVELOP's and OP_DEVELOP_NV12's first step. *t0..*t2 are for the
+// debug timing. Only the ES 3 way reads a frame as MIPI packs it (skip, as develop_quads').
+static int develop_rgb(uint32_t w, uint32_t h, uint32_t bpl, uint32_t bluefirst, int skip, double *t0, double *t1, double *t2)
+{
 	int err;
-	if (mode > 3 || !side_ok(w) || !side_ok(h) || bpl == 0 || bpl > 2 * MAX_SIDE ||
-	    (uint64_t)bpl * 4 < (uint64_t)w * 5 || w % 8 || h % 2)
-		return -EINVAL;
-	uint64_t need = mode == 0 ? (uint64_t)w * h * 4 : mode == 3 ? (uint64_t)w * h * 3 / 2 : (uint64_t)w * h * 2;
-	if ((err = shm_take(&g.raw, &fds[0], (uint64_t)bpl * h)) || (err = shm_take(&g.tables, &fds[1], 3 * 2048)))
-		return err;
-	// The out buffer is taken whenever it is passed, used or not, so a later read-back finds it mapped.
-	if ((fds[2] >= 0 || mode != 2) && (err = shm_take(&g.out, &fds[2], mode == 2 ? 1 : need)))
-		return err;
+	if (skip >= 0 && !g.p_cells)
+		return -ENOSYS;
 	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
 		return -EIO;
 	if (!g.raw_tex) {
@@ -2792,11 +3047,17 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, g.raw_tex);
 	}
-	double t0 = debug ? now_ms() : 0;
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bpl, h, GL_LUMINANCE, GL_UNSIGNED_BYTE, g.raw.p);
+	*t0 = debug ? now_ms() : 0;
 	glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, g.tab_tex);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 2048, 3, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, g.tables.p);
+	if (g.p_cells && develop_quads(w, h, bpl, bluefirst, skip) == 0)
+		goto done;
+	if (skip >= 0)
+		return -ENOSYS;
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.raw_tex);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bpl, h, GL_LUMINANCE, GL_UNSIGNED_BYTE, g.raw.p);
 
 	glDisable(GL_BLEND);
 	glBindFramebuffer(GL_FRAMEBUFFER, g.smp_fbo);
@@ -2818,12 +3079,32 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 	glUniform2f(glGetUniformLocation(g.p_develop, "size"), w, h);
 	glUniform1f(glGetUniformLocation(g.p_develop, "bluefirst"), bluefirst);
 	quad();
-	double t1 = 0, t2 = 0;
+done:
+	*t1 = *t2 = 0;
 	if (debug) {
-		t1 = now_ms();
+		*t1 = now_ms();
 		glFinish();
-		t2 = now_ms();
+		*t2 = now_ms();
 	}
+	return 0;
+}
+
+static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
+{
+	uint32_t w = r->a[0], h = r->a[1], bpl = r->a[2], bluefirst = r->a[3], mode = r->a[4];
+	int err;
+	if (mode > 3 || !side_ok(w) || !side_ok(h) || bpl == 0 || bpl > 2 * MAX_SIDE ||
+	    (uint64_t)bpl * 4 < (uint64_t)w * 5 || w % 8 || h % 2)
+		return -EINVAL;
+	uint64_t need = mode == 0 ? (uint64_t)w * h * 4 : mode == 3 ? (uint64_t)w * h * 3 / 2 : (uint64_t)w * h * 2;
+	if ((err = shm_take(&g.raw, &fds[0], (uint64_t)bpl * h)) || (err = shm_take(&g.tables, &fds[1], 3 * 2048)))
+		return err;
+	// The out buffer is taken whenever it is passed, used or not, so a later read-back finds it mapped.
+	if ((fds[2] >= 0 || mode != 2) && (err = shm_take(&g.out, &fds[2], mode == 2 ? 1 : need)))
+		return err;
+	double t0, t1, t2;
+	if ((err = develop_rgb(w, h, bpl, bluefirst, -1, &t0, &t1, &t2)))
+		return err;
 	if (mode == 1 || mode == 2) {
 		if (mode == 2) {
 			uint32_t stride = 0;
@@ -2876,6 +3157,294 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 		    w, h, mode, t1 - t0, t2 - t1, now_ms() - t2);
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+}
+
+// nv12_image is an EGL image of one plane of an encoder's NV12 buffer: w x h of fourcc (R8 or GR88) at
+// offset, stride bytes a row; with its texture and framebuffer object in *tex, *fbo.
+static EGLImageKHR nv12_image(int fd, uint32_t fourcc, uint32_t w, uint32_t h, uint32_t offset, uint32_t stride,
+			      GLuint *tex, GLuint *fbo)
+{
+	const char *ext = eglQueryString(g.dpy, EGL_EXTENSIONS);
+	if (!create_image || !image_texture || !ext || !strstr(ext, "EGL_EXT_image_dma_buf_import"))
+		return EGL_NO_IMAGE_KHR;
+	// The encoder's buffers are linear: said so where the driver takes modifiers, rather than left to
+	// its default for a buffer without one (linear on freedreno too, but not a promise).
+	int mods = strstr(ext, "EGL_EXT_image_dma_buf_import_modifiers") != NULL;
+	const EGLint attrs[] = {
+		EGL_WIDTH, (EGLint)w, EGL_HEIGHT, (EGLint)h,
+		EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fourcc,
+		EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+		EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)offset,
+		EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+		mods ? EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT : EGL_NONE, 0, // DRM_FORMAT_MOD_LINEAR, low and high halves
+		EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+		EGL_NONE };
+	EGLImageKHR img = create_image(g.dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+	if (img == EGL_NO_IMAGE_KHR)
+		return img;
+	*tex = texture(); // nearest, clamped: only drawn into, but no default left to chance
+	image_texture(GL_TEXTURE_2D, img);
+	glGenFramebuffers(1, fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
+	if (glGetError() != GL_NO_ERROR || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glDeleteFramebuffers(1, fbo);
+		glDeleteTextures(1, tex);
+		*fbo = *tex = 0;
+		destroy_image(g.dpy, img);
+		return EGL_NO_IMAGE_KHR;
+	}
+	return img;
+}
+
+static void nv12_slot_drop(struct nv12_slot *sl)
+{
+	if (sl->yfbo)
+		glDeleteFramebuffers(1, &sl->yfbo);
+	if (sl->uvfbo)
+		glDeleteFramebuffers(1, &sl->uvfbo);
+	if (sl->ytex)
+		glDeleteTextures(1, &sl->ytex);
+	if (sl->uvtex)
+		glDeleteTextures(1, &sl->uvtex);
+	if (sl->yimg != EGL_NO_IMAGE_KHR && sl->yimg)
+		destroy_image(g.dpy, sl->yimg);
+	if (sl->uvimg != EGL_NO_IMAGE_KHR && sl->uvimg)
+		destroy_image(g.dpy, sl->uvimg);
+	memset(sl, 0, sizeof(*sl));
+}
+
+// nv12_drop is OP_NV12_DROP.
+static int nv12_drop(void)
+{
+	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+		return -EIO;
+	for (int i = 0; i < NV12_SLOTS; i++)
+		nv12_slot_drop(&g.nv12_slot[i]);
+	glFinish();
+	return 0;
+}
+
+// enc_plane draws one plane of an encoder's buffer: prog into fbo at vw x vh, from g.rgb_tex.
+static void enc_plane(GLuint prog, GLuint fbo, uint32_t vw, uint32_t vh, uint32_t w, uint32_t h, const uint32_t crop[4],
+		      uint32_t ow, uint32_t oh)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glViewport(0, 0, vw, vh);
+	glUseProgram(prog);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.rgb_tex);
+	glUniform1i(glGetUniformLocation(prog, "rgb"), 0);
+	glUniform2f(glGetUniformLocation(prog, "size"), w, h);
+	glUniform4f(glGetUniformLocation(prog, "crop"), crop[0], crop[1], crop[2], crop[3]);
+	glUniform2f(glGetUniformLocation(prog, "osize"), ow, oh);
+	glUniform2i(glGetUniformLocation(prog, "at"), crop[0], crop[1]);
+	quad();
+}
+
+// develop_nv12 is OP_DEVELOP_NV12. The encoder's buffer is drawn into where it is: nothing is read back.
+// The reply is sent once the GPU is done (glFinish), so the encoder may take the buffer right after it.
+static int develop_nv12(struct req *r, int fds[3])
+{
+	uint32_t w = r->a[0] & 0xffff, h = r->a[0] >> 16;
+	uint32_t bpl = r->a[1] & 0x7fff, slot = (r->a[1] >> 16) & 0xf, bluefirst = r->a[1] >> 31;
+	int skip = (r->a[1] >> 30 & 1) ? (int)(r->a[1] >> 28 & 3) : -1;
+	uint32_t crop[4] = { r->a[2] & 0xffff, r->a[2] >> 16, r->a[3] & 0xffff, r->a[3] >> 16 };
+	uint32_t ow = r->a[4] & 0xffff, oh = r->a[4] >> 16, stride = r->a[5], uv_off = r->a[6];
+	int err;
+	if (!g.p_nv12y || !g.p_nv12uv)
+		return -ENOSYS;
+	if (!side_ok(w) || !side_ok(h) || bpl == 0 || (uint64_t)bpl * 4 < (uint64_t)w * 5 || w % 8 || h % 2 ||
+	    (skip > 0 && bpl < (w / 4 + 1) * 5) || // its last pixels are in a group more
+	    !side_ok(ow) || !side_ok(oh) || ow % 2 || oh % 2 || !crop[2] || !crop[3] ||
+	    crop[0] + crop[2] > w || crop[1] + crop[3] > h || stride < ow || stride > 4 * MAX_SIDE ||
+	    (uint64_t)uv_off < (uint64_t)stride * oh)
+		return -EINVAL;
+	if ((err = shm_take(&g.raw, &fds[0], (uint64_t)bpl * h)) || (err = shm_take(&g.tables, &fds[1], 3 * 2048)))
+		return err;
+	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+		return -EIO;
+	struct nv12_slot *sl = &g.nv12_slot[slot];
+	if (fds[2] >= 0) {
+		// A buffer new to the slot: the images hold the dmabuf themselves, so its descriptor is closed.
+		nv12_slot_drop(sl);
+		int fd = fds[2];
+		fds[2] = -1;
+		sl->yimg = nv12_image(fd, FOURCC('R', '8', ' ', ' '), ow, oh, 0, stride, &sl->ytex, &sl->yfbo);
+		sl->uvimg = sl->yimg == EGL_NO_IMAGE_KHR ? EGL_NO_IMAGE_KHR
+			: nv12_image(fd, FOURCC('G', 'R', '8', '8'), ow / 2, oh / 2, uv_off, stride, &sl->uvtex, &sl->uvfbo);
+		close(fd);
+		if (sl->yimg == EGL_NO_IMAGE_KHR || sl->uvimg == EGL_NO_IMAGE_KHR) {
+			say("the encoder's buffer cannot be drawn into (R8/GR88 images of a dmabuf)");
+			nv12_slot_drop(sl);
+			return -EINVAL;
+		}
+		sl->ow = ow, sl->oh = oh, sl->stride = stride, sl->uv_off = uv_off;
+	}
+	if (!sl->yfbo || sl->ow != ow || sl->oh != oh || sl->stride != stride || sl->uv_off != uv_off)
+		return -EINVAL; // the slot holds no buffer, or one of another geometry: echod passes it again
+	double t0, t1, t2;
+	if ((err = develop_rgb(w, h, bpl, bluefirst, skip, &t0, &t1, &t2)))
+		return err;
+	glDisable(GL_BLEND);
+	int one = g.p_cells && crop[2] == ow && crop[3] == oh; // not scaled
+	enc_plane(one ? g.p_nv12y3 : g.p_nv12y, sl->yfbo, ow, oh, w, h, crop, ow, oh);
+	enc_plane(one ? g.p_nv12uv3 : g.p_nv12uv, sl->uvfbo, ow / 2, oh / 2, w, h, crop, ow, oh);
+	glFinish();
+	if (debug)
+		say("develop nv12 %ux%u -> %ux%u slot %u: upload+submit %.1f ms, develop %.1f ms, nv12 %.1f ms",
+		    w, h, ow, oh, slot, t1 - t0, t2 - t1, now_ms() - t2);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+}
+
+// file_memfd is a memfd holding the first need bytes of path, for a check run from the command line.
+static int file_memfd(const char *path, size_t need)
+{
+	FILE *f = fopen(path, "rb");
+	int fd = memfd_create("techo5-check", MFD_CLOEXEC);
+	uint8_t *buf = malloc(need);
+	int ok = f && fd >= 0 && buf && fread(buf, 1, need, f) == need && write(fd, buf, need) == (ssize_t)need;
+	if (f)
+		fclose(f);
+	free(buf);
+	if (!ok) {
+		say("%s: not %zu bytes", path, need);
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+// develop_nv12_cli is `techo5-gpu --develop-nv12 RAW TABLES W H BPL BLUEFIRST X0 Y0 CW CH OW OH OUT.nv12
+// [OUT.rgba]`: OP_DEVELOP_NV12 run once, without an encoder, into a linear buffer of the GPU's laid out
+// as Venus lays out NV12 (stride ALIGN(ow, 128), CbCr at stride * ALIGN(oh, 32)), then read back and
+// written packed (ow x oh Y, then ow x oh/2 CbCr). OUT.rgba, if given, is the developed picture before
+// the conversion, w x h RGBA, for tools/gpu/nv12ref.py to compute the NV12 the cores would make and
+// compare. It reports whether the R8 and GR88 images could be drawn into (TECHO5_GPU_GLES=3 for an ES 3
+// context). With TECHO5_GPU_MIPI=N RAW is as MIPI packs it, N columns before the first wanted. The panel is not touched: it renders on the card's render node. TECHO5_GPU_REPEAT=N (up to
+// 3000) then develops the frame N more times, one every 33 ms as the camera's come, and gives the times.
+static int cmp_double(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
+
+static int develop_nv12_cli(int argc, char **argv)
+{
+	if (argc < 15) {
+		say("usage: %s --develop-nv12 RAW TABLES W H BPL BLUEFIRST X0 Y0 CW CH OW OH OUT.nv12 [OUT.rgba]", argv[0]);
+		return 2;
+	}
+	uint32_t v[10];
+	for (int i = 0; i < 10; i++)
+		v[i] = strtoul(argv[4 + i], NULL, 0);
+	uint32_t w = v[0], h = v[1], bpl = v[2], bf = v[3], ow = v[8], oh = v[9];
+	if (!side_ok(w) || !side_ok(h) || !side_ok(ow) || !side_ok(oh) || ow % 2 || oh % 2 || bpl > 0x7fff)
+		return 2;
+	uint32_t stride = (ow + 127) & ~127u, scan = (oh + 31) & ~31u, uv_off = stride * scan;
+	uint32_t rows = scan + (((oh / 2) + 15) & ~15u);
+	render_only = 1;
+	int err = gl_start();
+	if (err || !g.gbm) {
+		say("no GL on a DRM card: %s", strerror(err ? -err : ENODEV));
+		return 1;
+	}
+	say("%s, OpenGL ES %s", g.gpu, (const char *)glGetString(GL_VERSION));
+	// Memory of the GPU's, at least as large as the encoder's buffer: 32-bit texels in lines of its own
+	// (freedreno makes them a multiple of 256 bytes, which the encoder's need not be). The NV12 is laid
+	// out in it by our own stride.
+	uint32_t size = stride * rows, lines = (size + 4095) / 4096;
+	struct gbm_bo *bo = gbm_bo_create(g.gbm, 1024, lines, GBM_FORMAT_ABGR8888, GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+	uint32_t bstride = bo ? gbm_bo_get_stride(bo) : 0;
+	if (bstride != 4096) {
+		say("no linear buffer of %u bytes", size);
+		return 1;
+	}
+	int fds[3] = { file_memfd(argv[2], (size_t)bpl * h), file_memfd(argv[3], 3 * 2048), gbm_bo_get_fd(bo) };
+	if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0)
+		return 1;
+	struct req r = { .op = OP_DEVELOP_NV12 };
+	const char *mipi = getenv("TECHO5_GPU_MIPI"); // RAW is as MIPI packs it, this many columns before the first
+	r.a[0] = w | h << 16, r.a[1] = bpl | (bf ? 1u << 31 : 0) | (mipi ? 1u << 30 | (atoi(mipi) & 3u) << 28 : 0);
+	r.a[2] = v[4] | v[5] << 16, r.a[3] = v[6] | v[7] << 16, r.a[4] = ow | oh << 16, r.a[5] = stride, r.a[6] = uv_off;
+	double t0 = now_ms();
+	err = develop_nv12(&r, fds);
+	double t1 = now_ms();
+	for (int i = 0; i < 3; i++)
+		if (fds[i] >= 0)
+			close(fds[i]);
+	if (err) {
+		say("develop nv12: %s", strerror(-err));
+		return 1;
+	}
+	say("develop nv12 %ux%u -> %ux%u: %.2f ms (first run: shader compile and uploads included)", w, h, ow, oh, t1 - t0);
+	const char *rep = getenv("TECHO5_GPU_REPEAT");
+	int times = rep ? atoi(rep) : 0;
+	if (times > 0 && times <= 3000) {
+		static double ms[3000];
+		double sum = 0, next = now_ms();
+		for (int i = 0; i < times; i++) {
+			int none[3] = { -1, -1, -1 }; // the helper keeps what it was given
+			next += 1000.0 / 30;
+			double wait = next - now_ms();
+			if (wait > 0)
+				usleep(wait * 1000);
+			double a = now_ms();
+			if ((err = develop_nv12(&r, none))) {
+				say("develop nv12, frame %d: %s", i, strerror(-err));
+				return 1;
+			}
+			sum += ms[i] = now_ms() - a;
+		}
+		// The first frame meets the lowest clock: told apart from a slow one later on.
+		double first = ms[0];
+		int slowest = 0, late = 0;
+		for (int i = 0; i < times; i++) {
+			slowest = ms[i] > ms[slowest] ? i : slowest;
+			late += ms[i] > 1000.0 / 30;
+		}
+		qsort(ms, times, sizeof(ms[0]), cmp_double);
+		say("repeat %d at 30 a second: mean %.2f ms, median %.2f, p95 %.2f, max %.2f (frame %d), first %.2f, "
+		    "%d over 33.3", times, sum / times, ms[times / 2], ms[times * 95 / 100], ms[times - 1], slowest, first, late);
+	}
+	uint32_t mstride = 0;
+	void *map = NULL;
+	uint8_t *p = gbm_bo_map(bo, 0, 0, 1024, lines, GBM_BO_TRANSFER_READ, &mstride, &map);
+	uint8_t *all = calloc(lines, bstride);
+	FILE *o = fopen(argv[14], "wb");
+	if (!p || !o || !all) {
+		say("cannot read the buffer back or write %s", argv[14]);
+		return 1;
+	}
+	for (uint32_t y = 0; y < lines; y++) // a map may be a copy with lines of another length
+		memcpy(all + (size_t)y * bstride, p + (size_t)y * mstride, bstride);
+	for (uint32_t y = 0; y < oh; y++)
+		fwrite(all + (size_t)y * stride, 1, ow, o);
+	for (uint32_t y = 0; y < oh / 2; y++)
+		fwrite(all + uv_off + (size_t)y * stride, 1, ow, o);
+	fclose(o);
+	free(all);
+	gbm_bo_unmap(bo, map);
+	if ((err = nv12_drop()) || g.nv12_slot[0].yimg) {
+		say("dropping the slot's images failed");
+		return 1;
+	}
+	if (argc > 15) {
+		uint8_t *rgba = malloc((size_t)w * h * 4);
+		glBindFramebuffer(GL_FRAMEBUFFER, g.rgb_fbo);
+		glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+		FILE *q = fopen(argv[15], "wb");
+		if (!rgba || !q || fwrite(rgba, 1, (size_t)w * h * 4, q) != (size_t)w * h * 4) {
+			say("cannot write %s", argv[15]);
+			return 1;
+		}
+		fclose(q);
+		free(rgba);
+	}
+	return 0;
 }
 
 // ---- the socket ----
@@ -2954,6 +3523,10 @@ int main(int argc, char **argv)
 		return mm21_cli(argc, argv, 0);
 	if (argc > 1 && !strcmp(argv[1], "--nv12"))
 		return mm21_cli(argc, argv, 1);
+	if (argc > 1 && !strcmp(argv[1], "--develop-nv12")) {
+		debug = getenv("TECHO5_GPU_DEBUG") != NULL;
+		return develop_nv12_cli(argc, argv);
+	}
 	int sock = 3;
 	debug = getenv("TECHO5_GPU_DEBUG") != NULL;
 	// On kbase (the MT8163 boards), a context the driver ended would otherwise leave this presenting
@@ -3018,6 +3591,12 @@ int main(int argc, char **argv)
 				break;
 			case OP_DEVELOP:
 				out.status = develop(&r, fds, &out, &out_fd);
+				break;
+			case OP_DEVELOP_NV12:
+				out.status = develop_nv12(&r, fds);
+				break;
+			case OP_NV12_DROP:
+				out.status = nv12_drop();
 				break;
 			case OP_BLANK:
 				out.status = blank(r.a[0]);

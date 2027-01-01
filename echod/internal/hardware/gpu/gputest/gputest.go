@@ -278,6 +278,13 @@ func serve() {
 				req.a[2]&0xffff, req.a[2]>>16, req.a[3], len(fds))
 		case 10: // sync
 			say("sync")
+		case 20: // develop into an encoder's NV12 buffer; refused as a development is, the buffers taken first
+			if refuseDevelop != 0 {
+				rep.status = -int32(refuseDevelop)
+			}
+			say("devnv12 slot=%d fds=%d", req.a[1]>>16&0xf, len(fds))
+		case 21: // let go of the encoder's buffers
+			say("nv12drop")
 		default:
 			rep.status = -int32(syscall.ENOSYS)
 		}

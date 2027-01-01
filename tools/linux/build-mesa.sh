@@ -29,7 +29,8 @@
 #
 # --freedreno builds freedreno instead of panfrost, for the Adreno 506 of the APQ8053 boards on
 # msm8953-mainline (the ThinkSmart View's, the Lenovo Smart Display 8's). The output is then
-# bin/techo5-mesa-<arch>-freedreno.tar.gz, so the Shows' build stays panfrost only.
+# bin/techo5-mesa-<arch>-freedreno.tar.gz, so the Shows' build stays panfrost only. It is a newer Mesa than
+# theirs: drawing into a video encoder's NV12 buffer (OP_DEVELOP_NV12) was only run with that one.
 #
 # --cross builds for arm on an x86_64 machine with no emulation, ten minutes instead of an hour: an
 # x86_64 Alpine container with clang and lld (mesa-armv7-cross.ini), and an armv7 sysroot filled from
@@ -64,6 +65,12 @@ OUT=techo5-mesa-$ARCH${KBASE:+-kbase}${FREEDRENO:+-freedreno}.tar.gz
 # the other, and the build would come out for the wrong one.
 VERSION=26.1.6
 SHA512=6746b73f5b87e8ff3723eee586b4b5f033dbe6d13cd0309d743b7fa484c350268859ec8ff21aadcbca7a04070cdaa7828146dd28dde4b1935bb879891d687f0b
+if [ -n "$FREEDRENO" ]; then
+	# The Adreno 506's fixes and NV12 planes on dma-buf import came after 26.1, and 26.2 does not build for
+	# armv7. The sum is the one Alpine edge's APKBUILD pins (aports master, main/mesa, 26.3.3-r1).
+	VERSION=26.3.3
+	SHA512=cdf57f90f9bec7e9d6480cbce6f449652916c48ff5279cea79ebda1c0e373f5e83044c73fe54555ef36e4a5bfa37ba8864b91726e10d3005a30003c7b6b7760d
+fi
 mkdir -p "$ROOT/bin"
 docker run --rm --platform "$PLATFORM" -e VERSION="$VERSION" -e SHA512="$SHA512" -e ARCH="$ARCH" -e KBASE="$KBASE" -e DRIVERS="$DRIVERS" \
 	-e CROSS="$CROSS" -e OUT="$OUT" -v "$ROOT/bin:/out" -v "$ROOT/tools/linux/patches/mesa:/patches:ro" \
@@ -76,7 +83,9 @@ docker run --rm --platform "$PLATFORM" -e VERSION="$VERSION" -e SHA512="$SHA512"
 	echo "$SHA512  mesa-$VERSION.tar.xz" | sha512sum -c -
 	tar -xJf "mesa-$VERSION.tar.xz"
 	cd "mesa-$VERSION"
-	for p in /patches/fixes/*.patch ${KBASE:+/patches/*.patch}; do
+	FIXES=/patches/fixes/*.patch
+	[ "$DRIVERS" = freedreno ] && FIXES= # all of them are panfrost'"'"'s, against its VERSION
+	for p in $FIXES ${KBASE:+/patches/*.patch}; do
 		echo "patch: $(basename "$p")"
 		patch -p1 -s < "$p"
 	done
@@ -108,8 +117,12 @@ docker run --rm --platform "$PLATFORM" -e VERSION="$VERSION" -e SHA512="$SHA512"
 	# found it; the tools above still run on both, so their packages stay and only SPIRV-Tools is hidden.
 	# (A cross build looks for its libraries under /sysroot, where it is not.)
 	mkdir -p /tmp/hidden && mv /usr/lib/pkgconfig/SPIRV-Tools*.pc /tmp/hidden/
+	# Freedreno offers to build libxml2 and libarchive for its command stream tools, which are not built
+	# here, and would install both over the root filesystem: no fallback subprojects.
+	ONLY=
+	[ "$DRIVERS" = freedreno ] && ONLY="-Dfreedreno-kmds=msm --wrap-mode=nofallback"
 	meson setup build $CROSS_FILE --prefix=/usr --buildtype=release -Db_ndebug=true \
-		-Dgallium-drivers=$DRIVERS -Dvulkan-drivers= -Dllvm=disabled -Dplatforms= \
+		-Dgallium-drivers=$DRIVERS $ONLY -Dvulkan-drivers= -Dllvm=disabled -Dplatforms= \
 		-Degl=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dgbm=enabled \
 		-Dmesa-clc=system -Dprecomp-compiler=system \
 		-Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=enabled \

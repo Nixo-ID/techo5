@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -76,6 +77,8 @@ const (
 	opMM21Check    = 17
 	opPresentNV12  = 18
 	opNV12Check    = 19
+	opDevelopNV12  = 20
+	opNV12Drop     = 21
 
 	// helloWait bounds the first reply: the helper compiles its shaders before it answers, which with
 	// an empty shader cache (a new unit, or a Mesa update) takes several seconds.
@@ -188,6 +191,9 @@ func ensure() (*helper, error) {
 		failed = time.Now()
 		return nil, fmt.Errorf("gpu: no helper: %w", err)
 	}
+	// For a camera's frame, which goes by the cores rather than wait for this.
+	starting.Store(true)
+	defer starting.Store(false)
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		failed = time.Now()
@@ -1219,6 +1225,162 @@ func DevelopDMABuf(raw []byte, w, h, bpl int, tables *[3][2048]uint8, blueFirst 
 		return -1, 0, errors.New("gpu: no dmabuf for this size")
 	}
 	return dmabuf.fd, dmabuf.stride, nil
+}
+
+// NV12Target is a hardware video encoder's NV12 picture buffer for DevelopNV12: its dmabuf, its slot
+// (buffer index) and epoch (one per encoder opened), its layout, and the crop of the frame and the size
+// it is scaled to (nearest) on the way in.
+type NV12Target struct {
+	DMABuf, Slot   int
+	Epoch          uint64
+	Stride, UVOff  int
+	X0, Y0, CW, CH int
+	W, H           int
+}
+
+// nv12Slots is, per slot, the helper and encoder epoch the slot's dmabuf was last given for: the
+// helper keeps it as two images, so it goes again only to another helper or for another encoder.
+var nv12Slots [16]struct {
+	by    *helper
+	epoch uint64
+}
+
+// nv12Held is the helper that may hold an encoder's buffers: the last one sent any. Unlike nv12Slots it
+// stands after a frame that failed, which the helper can have taken the buffer for all the same.
+var nv12Held *helper
+
+// Raw is a camera's 10-bit Bayer frame for DevelopNV12: W by H pixels in lines of Line bytes. Four pixels are
+// five bytes, least significant bits first (as Develop takes them), or with MIPI as that packs them, their high
+// eight bits a byte each and then a byte of their low two; the picture then starts Skip (at most 3) pixels in.
+type Raw struct {
+	Pix        []byte
+	W, H, Line int
+	BlueFirst  bool
+	MIPI       bool
+	Skip       int
+}
+
+// DevelopNV12 develops a frame as Develop does and writes it as NV12 straight into t's buffer, on the GPU
+// (techo5-gpu OP_DEVELOP_NV12): BT.601 limited range, exactly as the cores' camera FullNV12 would.
+// Nothing comes back through the cores. The buffer is complete when this returns.
+func DevelopNV12(raw Raw, tables *[3][2048]uint8, t NV12Target) error {
+	w, h, bpl := raw.W, raw.H, raw.Line
+	if t.DMABuf < 0 || t.Slot < 0 || t.Slot >= len(nv12Slots) || bpl > 0x7fff || w > 0xffff || h > 0xffff ||
+		raw.Skip < 0 || raw.Skip > 3 || len(raw.Pix) < bpl*h {
+		return errors.New("gpu: no buffer to develop into")
+	}
+	if starting.Load() {
+		return ErrNoHelper // whoever starts it holds mu for a second or more
+	}
+	// Never long: the encoder sleeps when no picture comes for 2 s, and faults when it wakes.
+	if !lockWithin(&dev.Mutex, nv12Lock) {
+		return ErrBusy
+	}
+	defer dev.Unlock()
+	if err := sized(&dev.raw, "techo5-raw", bpl*h); err != nil {
+		return err
+	}
+	if err := sized(&dev.tables, "techo5-tables", 3*2048); err != nil {
+		return err
+	}
+	copy(dev.raw.mem, raw.Pix[:bpl*h])
+	for i := range tables {
+		copy(dev.tables.mem[i*2048:], tables[i][:])
+	}
+	a1 := uint32(bpl) | uint32(t.Slot)<<16
+	if raw.BlueFirst {
+		a1 |= 1 << 31
+	}
+	if raw.MIPI {
+		a1 |= 1<<30 | uint32(raw.Skip)<<28
+	}
+	if !lockWithin(&mu, nv12Lock) {
+		return ErrBusy // the screen's request takes long, or a helper is being started
+	}
+	defer mu.Unlock()
+	by := running
+	if by == nil {
+		startAside()
+		return ErrNoHelper
+	}
+	// The helper takes descriptors in order (raw, tables, the encoder's buffer): all three go together
+	// whenever it lacks any of them, as for Develop.
+	sl := &nv12Slots[t.Slot]
+	var fds []int
+	if dev.raw.sent != by || dev.tables.sent != by || sl.by != by || sl.epoch != t.Epoch {
+		fds = []int{dev.raw.fd, dev.tables.fd, t.DMABuf}
+		nv12Held = by
+	}
+	_, err := by.callWait(request{op: opDevelopNV12, a: [7]uint32{uint32(w) | uint32(h)<<16, a1,
+		uint32(t.X0) | uint32(t.Y0)<<16, uint32(t.CW) | uint32(t.CH)<<16, uint32(t.W) | uint32(t.H)<<16,
+		uint32(t.Stride), uint32(t.UVOff)}}, fds, nv12Wait)
+	if broken(err) {
+		drop(err)
+	}
+	if err != nil {
+		sl.by = nil // whatever the helper holds for the slot now, it gets the buffer again next time
+		return err
+	}
+	dev.raw.given()
+	dev.tables.given()
+	sl.by, sl.epoch = by, t.Epoch
+	return nil
+}
+
+// ErrBusy is DevelopNV12 finding the GPU taken by something else for longer than a camera's frame can wait.
+var ErrBusy = errors.New("gpu: busy")
+
+const (
+	// nv12Lock is how long DevelopNV12 waits for its turn, twice at most.
+	nv12Lock = 250 * time.Millisecond
+	// nv12Wait bounds the development itself: some 20 ms, 90 for the first.
+	nv12Wait = time.Second
+)
+
+// lockWithin takes m, giving up after d.
+func lockWithin(m *sync.Mutex, d time.Duration) bool {
+	for end := time.Now().Add(d); !m.TryLock(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
+}
+
+// starting is while a helper is being started, by whoever; aside is one start by startAside at a time.
+var starting, aside atomic.Bool
+
+// startAside starts a helper, unless one failed lately, without the caller waiting: it takes seconds.
+func startAside() {
+	if aside.CompareAndSwap(false, true) {
+		go func() {
+			defer aside.Store(false)
+			Available()
+		}()
+	}
+}
+
+// DropNV12 has the helper let go of every encoder buffer DevelopNV12 gave it: the helper's images keep
+// the dmabufs, and with them the encoder's contiguous memory, alive after the encoder itself is closed.
+// Called when the encoder closes; nothing to do where no helper runs (a helper that went took them along).
+func DropNV12() {
+	// dev's lock as DevelopNV12 holds it, so the two never interleave whoever calls them.
+	dev.Lock()
+	defer dev.Unlock()
+	mu.Lock()
+	held := nv12Held != nil && nv12Held == running
+	nv12Held = nil
+	for i := range nv12Slots {
+		nv12Slots[i].by, nv12Slots[i].epoch = nil, 0
+	}
+	mu.Unlock()
+	if !held {
+		return
+	}
+	// On the helper already running only: a new one holds nothing.
+	if _, err := doRunning(request{op: opNV12Drop}, nil, replyWait); err != nil {
+		slog.Debug("gpu: nv12 buffers not dropped", "err", err)
+	}
 }
 
 // develop sends a development; out is the out buffer's size, 0 when the result stays on the GPU.

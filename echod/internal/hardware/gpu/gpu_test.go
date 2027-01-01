@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu/gputest"
@@ -626,4 +627,99 @@ func TestTurnedOverRotation(t *testing.T) {
 			t.Errorf("rotated=%v turned=%v: opens %q, want %s", c.rotated, c.turned, opens, c.want)
 		}
 	}
+}
+
+// nv12Frame develops one small frame into slot of the encoder epoch.
+func nv12Frame(t *testing.T, slot int, epoch uint64) error {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "nv12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	return gpu.DevelopNV12(gpu.Raw{Pix: make([]byte, 10*2), W: 8, H: 2, Line: 10}, new([3][2048]uint8),
+		gpu.NV12Target{DMABuf: int(f.Fd()), Slot: slot, Epoch: epoch, Stride: 128, UVOff: 128 * 32, CW: 8, CH: 2, W: 8, H: 2})
+}
+
+// wantOps is the log's op lines, less the process they came from.
+func wantOps(t *testing.T, log *gputest.Log, op string, want ...string) {
+	t.Helper()
+	var got []string
+	for _, l := range log.Ops(op) {
+		_, rest, _ := strings.Cut(l, " ")
+		got = append(got, rest)
+	}
+	if strings.Join(got, "; ") != strings.Join(want, "; ") {
+		t.Errorf("%s: %q, want %q", op, got, want)
+	}
+}
+
+// An encoder's buffer goes to the helper once a slot, again for another encoder and after a drop; the
+// drop goes once, and not where nothing is held.
+func TestNV12SlotsAndDrop(t *testing.T) {
+	log := gputest.Use(t, gputest.Config{Panel: "4x8"})
+	if !gpu.Available() {
+		t.Fatal("no helper")
+	}
+	gpu.DropNV12()
+	wantOps(t, log, "nv12drop")
+	for _, f := range []struct {
+		slot  int
+		epoch uint64
+	}{{0, 1}, {0, 1}, {1, 1}, {1, 1}, {0, 2}} {
+		if err := nv12Frame(t, f.slot, f.epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gpu.DropNV12()
+	gpu.DropNV12()
+	wantOps(t, log, "nv12drop", "nv12drop")
+	if err := nv12Frame(t, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	wantOps(t, log, "devnv12", "devnv12 slot=0 fds=3", "devnv12 slot=0 fds=0", "devnv12 slot=1 fds=3",
+		"devnv12 slot=1 fds=0", "devnv12 slot=0 fds=3", "devnv12 slot=0 fds=3")
+}
+
+// A frame that failed may have left its buffer with the helper: the drop goes all the same, and the
+// buffer goes again with the next frame.
+func TestNV12DropAfterAFailure(t *testing.T) {
+	log := gputest.Use(t, gputest.Config{Panel: "4x8", RefuseDevelop: syscall.EIO})
+	if !gpu.Available() {
+		t.Fatal("no helper")
+	}
+	for range 2 {
+		if err := nv12Frame(t, 0, 1); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("develop: %v, want the helper's EIO", err)
+		}
+	}
+	gpu.DropNV12()
+	wantOps(t, log, "devnv12", "devnv12 slot=0 fds=3", "devnv12 slot=0 fds=3")
+	wantOps(t, log, "nv12drop", "nv12drop")
+}
+
+// The drop never starts a helper.
+func TestNV12DropStartsNoHelper(t *testing.T) {
+	noRetryWait(t)
+	log := gputest.Use(t, gputest.Config{Panel: "4x8"})
+	// Nor does a frame wait for one: it goes to the cores, and the helper is started aside.
+	if err := nv12Frame(t, 0, 1); !errors.Is(err, gpu.ErrNoHelper) {
+		t.Fatalf("develop with no helper: %v", err)
+	}
+	// Until the one started aside is there: a start of the test's own could leave that one to come after
+	// the stop below, as a second.
+	err := gpu.ErrNoHelper
+	for end := time.Now().Add(10 * time.Second); errors.Is(err, gpu.ErrNoHelper) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+		err = nv12Frame(t, 0, 1)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu.Stop(errors.New("test"))
+	gpu.DropNV12()
+	if n := len(log.Ops("hello")); n != 1 {
+		t.Errorf("%d helpers started, want 1", n)
+	}
+	wantOps(t, log, "nv12drop")
 }
