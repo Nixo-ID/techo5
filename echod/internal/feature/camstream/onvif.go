@@ -269,6 +269,17 @@ func scope(s string) string {
 // profileXML is the one profile: the camera, as JPEG.
 func profileXML(tag string) string {
 	w, h := size()
+	if h264Active() {
+		return fmt.Sprintf(`<%s token="main" fixed="true"><tt:Name>main</tt:Name>
+<tt:VideoSourceConfiguration token="camera"><tt:Name>camera</tt:Name><tt:UseCount>1</tt:UseCount>
+<tt:SourceToken>camera</tt:SourceToken><tt:Bounds x="0" y="0" width="%d" height="%d"/></tt:VideoSourceConfiguration>
+<tt:VideoEncoderConfiguration token="h264"><tt:Name>h264</tt:Name><tt:UseCount>1</tt:UseCount>
+<tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>
+<tt:Quality>%d</tt:Quality><tt:RateControl><tt:FrameRateLimit>%d</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>
+<tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl><tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>
+<tt:SessionTimeout>PT60S</tt:SessionTimeout></tt:VideoEncoderConfiguration>
+</%s>`, tag, w, h, h264.w, h264.h, quality, h264.fps, h264.kbps, h264.gop, tag)
+	}
 	return fmt.Sprintf(`<%s token="main" fixed="true"><tt:Name>main</tt:Name>
 <tt:VideoSourceConfiguration token="camera"><tt:Name>camera</tt:Name><tt:UseCount>1</tt:UseCount>
 <tt:SourceToken>camera</tt:SourceToken><tt:Bounds x="0" y="0" width="%d" height="%d"/></tt:VideoSourceConfiguration>
